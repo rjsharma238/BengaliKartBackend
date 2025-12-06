@@ -1,0 +1,130 @@
+const express = require('express');
+const router = express.Router();
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs').promises;
+const { authenticateToken, authorizeRoles } = require('./middleware/auth');
+
+// Ensure upload directory exists
+const createUploadDir = async (dir) => {
+  try { await fs.access(dir); } catch { await fs.mkdir(dir, { recursive: true }); }
+};
+
+// Local storage (note: this file lives in BengaliKartBackend/, so uploads dir is ./uploads)
+const storage = multer.diskStorage({
+  destination: async (req, file, cb) => {
+    const uploadDir = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
+    await createUploadDir(uploadDir);
+    cb(null, uploadDir);
+  },
+  filename: (req, file, cb) => {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    const ext = path.extname(file.originalname);
+    const basename = path.basename(file.originalname, ext);
+    cb(null, `${basename}-${uniqueSuffix}${ext}`);
+  }
+});
+
+// File filter
+const fileFilter = (req, file, cb) => {
+  const allowedTypes = process.env.ALLOWED_FILE_TYPES
+    ? process.env.ALLOWED_FILE_TYPES.split(',').map(t => t.trim())
+    : ['image/jpeg', 'image/jpg', 'image/png', 'image/webp']; // include image/jpg as well
+
+  if (allowedTypes.includes(file.mimetype)) return cb(null, true);
+  return cb(new Error(`File type ${file.mimetype} not allowed. Allowed types: ${allowedTypes.join(', ')}`), false);
+};
+
+// Multer configuration
+const upload = multer({
+  storage,
+  fileFilter,
+  limits: { fileSize: parseInt(process.env.MAX_FILE_SIZE) || (20 * 1024 * 1024) } // 20MB default
+});
+
+// Accept both 'images' and 'image' fields
+const uploadMulti = upload.fields([
+  { name: 'images', maxCount: 10 },
+  { name: 'image', maxCount: 10 },
+]);
+
+// Upload single image
+router.post('/image', authenticateToken, authorizeRoles('admin'), upload.single('image'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
+    const relativePath = `/uploads/${req.file.filename}`;
+    res.status(200).json({
+      message: 'Image uploaded successfully',
+      filePath: relativePath,
+      fullPath: req.file.path,
+      filename: req.file.filename,
+      size: req.file.size,
+      mimetype: req.file.mimetype
+    });
+  } catch (error) {
+    console.error('Upload error:', error);
+    res.status(500).json({ message: 'Upload failed', error: error.message });
+  }
+});
+
+// Upload multiple images (accepts both 'images' and 'image')
+router.post('/images', authenticateToken, authorizeRoles('admin'), uploadMulti, async (req, res) => {
+  try {
+    const files = [
+      ...(Array.isArray(req.files?.images) ? req.files.images : []),
+      ...(Array.isArray(req.files?.image) ? req.files.image : []),
+    ];
+    if (!files || files.length === 0) return res.status(400).json({ message: 'No files uploaded' });
+
+    const uploadedFiles = files.map(file => ({
+      filePath: `/uploads/${file.filename}`,
+      fullPath: file.path,
+      filename: file.filename,
+      size: file.size,
+      mimetype: file.mimetype
+    }));
+
+    res.status(200).json({
+      message: `${files.length} images uploaded successfully`,
+      files: uploadedFiles
+    });
+  } catch (error) {
+    console.error('Upload error:', error);
+    res.status(500).json({ message: 'Upload failed', error: error.message });
+  }
+});
+
+// Delete image
+router.delete('/image/:filename', authenticateToken, authorizeRoles('admin'), async (req, res) => {
+  try {
+    const filename = req.params.filename;
+    const uploadDir = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
+    const filePath = path.join(uploadDir, filename);
+
+    try { await fs.access(filePath); } catch {
+      return res.status(404).json({ message: 'File not found' });
+    }
+
+    await fs.unlink(filePath);
+    res.status(200).json({ message: 'Image deleted successfully' });
+  } catch (error) {
+    console.error('Delete error:', error);
+    res.status(500).json({ message: 'Delete failed', error: error.message });
+  }
+});
+
+// Health endpoint to verify upload service configuration
+router.get('/health', (req, res) => {
+  const maxSize = parseInt(process.env.MAX_FILE_SIZE) || (20 * 1024 * 1024);
+  const dir = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
+  res.status(200).json({
+    status: 'ok',
+    uploadDir: dir,
+    maxFileSize: maxSize,
+    allowedFileTypes: (process.env.ALLOWED_FILE_TYPES || 'image/jpeg,image/jpg,image/png,image/webp')
+      .split(',')
+      .map(s => s.trim())
+  });
+});
+
+module.exports = router;
